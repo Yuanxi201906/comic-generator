@@ -232,6 +232,44 @@ def upload_image_to_coze(image_path):
         return None, f"图片上传异常：{str(e)}"
 
 
+def speech_to_text(file_path):
+    """调用扣子原生语音识别 API，将上传的语音/视频提取为纯文本。"""
+    if not file_path:
+        return ""
+    
+    url = "https://api.coze.cn/v1/audio/transcriptions"
+    headers = {
+        "Authorization": f"Bearer {COZE_API_TOKEN}"
+        # 注意：使用 files 参数上传文件时，不需要手动写 Content-Type，requests 会自动处理
+    }
+    
+    try:
+        with open(file_path, "rb") as f:
+            files = {"file": f}
+            res = requests.post(url, headers=headers, files=files, proxies=NO_PROXY)
+            res_data = res.json()
+            
+            # 扣子的标准返回结构是 {"code": 0, "data": {"text": "转录的文本内容"}}
+            if res_data.get("code") == 0 and "data" in res_data:
+                return res_data["data"].get("text", "")
+            # 兼容其他大模型标准格式
+            elif "text" in res_data:
+                return res_data["text"]
+            else:
+                error_msg = res_data.get("msg", "未知错误")
+                print(f"[ASR Error] 语音识别失败: {res_data}")
+                return f"（识别失败：{error_msg}）"
+                
+    except Exception as e:
+        print(f"语音识别异常: {str(e)}")
+        return f"（网络或文件读取异常，请重试）"
+
+
+
+
+
+
+
 def download_image_to_local(image_url):
     """将远程图片下载到本地临时文件，解决 Gradio SSRF 白名单限制。"""
     try:
@@ -562,12 +600,20 @@ def user_send(user_message, input_mode, audio_input, video_input, history, sessi
     message = ""
     if input_mode == "文字":
         message = (user_message or "").strip()
+        
     elif input_mode == "语音":
         if audio_input:
-            message = f"（用户发送了一条语音消息：{os.path.basename(audio_input)}）"
+            print("正在将语音识别为文字...")
+            recognized_text = speech_to_text(audio_input)
+            # 加上一个小小的 🎤 麦克风图标，既能在聊天框区分，也能给大模型暗示这是语音输入
+            message = f"🎤 {recognized_text}" if recognized_text else "（未识别到有效语音，请大声点）"
+            
     elif input_mode == "视频通话":
         if video_input:
-            message = f"（用户发起了一段视频通话：{os.path.basename(video_input)}）"
+            print("正在提取视频声音并识别...")
+            recognized_text = speech_to_text(video_input)
+            # 加上一个 📹 摄像机图标
+            message = f"📹 {recognized_text}" if recognized_text else "（未识别到视频中的有效声音）"
 
     if not message:
         yield "", None, None, history
@@ -576,9 +622,11 @@ def user_send(user_message, input_mode, audio_input, video_input, history, sessi
     # 追加用户新消息和 AI 空位
     history.append({"role": "user", "content": message})
     history.append({"role": "assistant", "content": ""})
+    
+    # 🌟 这里的 yield 非常重要，它会让前端立刻把转录出来的文字显示在聊天框里！
     yield "", None, None, history
 
-    # 🌟 直接传递 history 获取流式响应
+    # 直接传递 history 获取流式响应
     for full_text in call_coze_bot_v3_stream(CHAT_BOT_ID, session_id, history):
         if isinstance(history[-1], dict):
             history[-1]["content"] = full_text
@@ -614,12 +662,12 @@ def hide_clear_confirmation():
 # ==========================================
 # 修改：沟通结束与提炼函数
 # ==========================================
-def finish_and_extract(history, session_id, uploaded_image):
+def finish_and_extract(history, session_id):
     if not history:
-        return "聊天记录为空，没有任何可以总结的内容哦！", ""
+        return "聊天记录为空，没有任何可以总结的内容哦！", gr.update()
     
     chat_log = ""
-    # 🌟 使用对象/字典双重兼容提取数据
+    # 🌟 提取对话（兼容对象和字典）
     for msg in history:
         role = msg.get("role", "") if isinstance(msg, dict) else getattr(msg, "role", "")
         content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
@@ -630,26 +678,16 @@ def finish_and_extract(history, session_id, uploaded_image):
             elif role == "assistant":
                 chat_log += f"AI：{content}\n"
     
+    # 1. 呼叫编剧大脑提炼文字（现在它只做这一件事，绝不越权！）
     extracted_script = call_coze_bot_v3(SCRIPT_BOT_ID, session_id, chat_log)
 
     if extracted_script.startswith(("接口请求失败:", "系统调用异常:", "⚠️")):
-        return extracted_script, ""
+        return extracted_script, gr.update()
     
-    if not uploaded_image:
-        return extracted_script, ""
-
-    coze_image_param, upload_error = upload_image_to_coze(uploaded_image)
-    if not coze_image_param:
-        print(f"finish_and_extract 图片上传失败: {upload_error}")
-        return extracted_script, ""
-
-    _, _, raw_data = run_coze_workflow(extracted_script, coze_image_param)
+    # 返回剧本，并在漫画区域给出一个优雅的引导提示，提示用户去点第三步
+    comic_hint = "<div style='text-align:center;color:#666;padding:40px;'>✅ 剧本提炼完成！<br><br>请在上方确认参考图片，然后点击【🎬 生成漫画】按钮。</div>"
     
-    if raw_data:
-        panels = parse_comic_panels(raw_data)
-        comic_html = render_comic_html(panels)
-        return extracted_script, comic_html
-    return extracted_script, ""
+    return extracted_script, comic_hint
 
 def generate_comic_with_reference(script, reference_image, session_id):
     """用提炼好的剧本 + 参考图生成漫画"""
@@ -889,8 +927,8 @@ with gr.Blocks() as demo:
         outputs=[chatbot, script_output, comic_output, session_id]
     ).then(fn=hide_clear_confirmation, inputs=[], outputs=[clear_confirmation])
     cancel_clear_btn.click(fn=hide_clear_confirmation, inputs=[], outputs=[clear_confirmation])
-    # "沟通结束"按钮：传递第三步的上传图片参数
-    end_btn.click(fn=finish_and_extract, inputs=[chatbot, session_id, reference_image], outputs=[script_output, comic_output])
+    # "沟通结束"按钮：移除了 reference_image 输入参数，专心搞剧本
+    end_btn.click(fn=finish_and_extract, inputs=[chatbot, session_id], outputs=[script_output, comic_output])
     
     # 生成漫画事件：使用提炼好的剧本 + 参考图片
     generate_comic_btn.click(
