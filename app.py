@@ -8,6 +8,11 @@ import base64
 import socket
 import re
 from dotenv import load_dotenv
+from sign_language_recognizer import (
+    clear_stream_session,
+    recognize_frame,
+    reset_all_stream_sessions,
+)
 
 # ==========================================
 # 1. 环境变量配置 (从 .env 文件自动加载)
@@ -17,6 +22,7 @@ load_dotenv()
 COZE_API_TOKEN = os.getenv("COZE_API_TOKEN", "")
 CHAT_BOT_ID = os.getenv("CHAT_BOT_ID", "")
 SCRIPT_BOT_ID = os.getenv("SCRIPT_BOT_ID", "")
+CORRECT_BOT_ID = os.getenv("CORRECT_BOT_ID", "")
 COZE_WORKFLOW_ID = os.getenv("COZE_WORKFLOW_ID", "")
 
 # 禁用代理，避免系统代理干扰 Coze API 直连
@@ -194,6 +200,39 @@ def call_coze_bot_v3_stream(bot_id, user_id, history):
         yield display_text + "\n\n[🔌 连接丢失] 无法连接到服务器，可能网络发生切换。"
     except Exception as e:
         yield display_text + f"\n\n[❌ 系统异常] {str(e)}"
+
+
+def call_correction_bot(raw_text, session_id):
+    """
+    调用文本矫正智能体，返回 (矫正后文本, 是否需要修复, 追问话术)
+    兼容纯文本输出和 JSON 输出。
+    """
+    if not CORRECT_BOT_ID:
+        return raw_text, False, ""
+
+    res = call_coze_bot_v3(CORRECT_BOT_ID, session_id, raw_text)
+
+    # 如果接口报错，降级使用原始文本，不阻塞主流程
+    if not res or res.startswith(("接口请求失败:", "系统调用异常:", "⚠️", "对话被中断", "未从服务器")):
+        print(f"[Correction Fallback] 矫正调用异常，使用原文: {res}")
+        return raw_text, False, ""
+
+    # 尝试解析 JSON（去掉可能存在的 ```json ... ``` 包裹）
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", res.strip(), flags=re.IGNORECASE)
+    try:
+        data = json.loads(cleaned)
+        if isinstance(data, dict) and "corrected_text" in data:
+            return (
+                str(data.get("corrected_text") or raw_text).strip(),
+                bool(data.get("need_repair", False)),
+                str(data.get("repair_question", "")).strip()
+            )
+    except json.JSONDecodeError:
+        pass
+
+    # 如果智能体直接返回矫正后的纯文本
+    return res.strip(), False, ""
+
 
 # ==========================================
 # 新增：图片转 Base64 的辅助函数
@@ -595,56 +634,103 @@ def render_comic_html(panels):
 # ==========================================
 # 3. 前端交互控制逻辑
 # ==========================================
-def user_send(user_message, input_mode, audio_input, video_input, history, session_id):
-    """处理文字、语音和视频输入，并以流式打字机效果逐字输出机器人回复。"""
-    message = ""
+def user_send(user_message, input_mode, audio_input, video_input, enable_correction, history, session_id):
+    """处理输入 -> 文本矫正 -> 流式对话回复"""
+    raw_message = ""
+    prefix = ""
+
     if input_mode == "文字":
-        message = (user_message or "").strip()
-        
+        raw_message = (user_message or "").strip()
     elif input_mode == "语音":
         if audio_input:
             print("正在将语音识别为文字...")
             recognized_text = speech_to_text(audio_input)
-            # 加上一个小小的 🎤 麦克风图标，既能在聊天框区分，也能给大模型暗示这是语音输入
-            message = f"🎤 {recognized_text}" if recognized_text else "（未识别到有效语音，请大声点）"
-            
+            raw_message = (recognized_text or "").strip()
+            prefix = "🎤 "
     elif input_mode == "视频通话":
         if video_input:
             print("正在提取视频声音并识别...")
             recognized_text = speech_to_text(video_input)
-            # 加上一个 📹 摄像机图标
-            message = f"📹 {recognized_text}" if recognized_text else "（未识别到视频中的有效声音）"
+            raw_message = (recognized_text or "").strip()
+            prefix = "📹 "
 
-    if not message:
-        yield "", None, None, history
+    if not raw_message:
+        yield "", None, None, history, gr.skip()
         return
 
-    # 追加用户新消息和 AI 空位
-    history.append({"role": "user", "content": message})
-    history.append({"role": "assistant", "content": ""})
-    
-    # 🌟 这里的 yield 非常重要，它会让前端立刻把转录出来的文字显示在聊天框里！
-    yield "", None, None, history
+    yield "", None, None, history, gr.skip()
 
-    # 直接传递 history 获取流式响应
+    # 1. 文本矫正阶段
+    final_text = raw_message
+    need_repair = False
+    repair_question = ""
+    correction_output = f"原文：{raw_message}（未开启矫正）"
+
+    if enable_correction and CORRECT_BOT_ID:
+        # 先在前端提示正在矫正
+        yield "", None, None, history, f"⏳ 正在矫正语义...\n原文：{raw_message}"
+        final_text, need_repair, repair_question = call_correction_bot(raw_message, session_id)
+        if need_repair and repair_question:
+            correction_output = f"原文：{raw_message}\n⚠️ 语义不完整，已触发澄清：{repair_question}"
+        else:
+            correction_output = f"原文：{raw_message}\n✅ 矫正后：{final_text}"
+
+    # 2. 追加用户消息（使用矫正后的文本）和 AI 占位
+    display_user_msg = f"{prefix}{final_text}"
+    history.append({"role": "user", "content": display_user_msg})
+
+    # 如果触发了沟通修复，直接由系统追问，不再请求主对话机器人
+    if need_repair and repair_question:
+        history.append({"role": "assistant", "content": f"💡 {repair_question}"})
+        yield "", None, None, history, correction_output
+        return
+
+    history.append({"role": "assistant", "content": ""})
+    yield "", None, None, history, correction_output
+
+    # 3. 调用主对话机器人流式回复
     for full_text in call_coze_bot_v3_stream(CHAT_BOT_ID, session_id, history):
         if isinstance(history[-1], dict):
             history[-1]["content"] = full_text
         else:
             history[-1].content = full_text
-            
-        yield "", None, None, history
+        yield "", None, None, history, correction_output
+
+
 def toggle_input_mode(input_mode):
-    """根据输入方式显示对应的输入控件。"""
+    """根据输入方式显示对应的输入控件。手语模式直接用识别框作为输入区。"""
     return (
         gr.update(visible=input_mode == "文字"),
         gr.update(visible=input_mode == "语音"),
-        gr.update(visible=input_mode == "视频通话")
+        gr.update(visible=input_mode == "视频通话"),
+        gr.update(visible=input_mode == "手语")
     )
+
+
+def on_sign_frame(frame, session_id):
+    """摄像头每来一帧就调用一次，返回累计识别文本。"""
+    text = recognize_frame(frame, session_id)
+    if text is None:
+        return gr.skip()
+    return text
+
+
+def clear_sign_text(session_id):
+    """清空手语识别结果与帧缓冲。"""
+    clear_stream_session(session_id)
+    return ""
+
 
 def start_new_scenario():
     """清空所有状态，开启新场景 ID"""
-    return [], "", "<div style='text-align:center;color:#999;padding:40px;'>等待生成漫画...</div>", str(uuid.uuid4()), ""
+    reset_all_stream_sessions()
+    return (
+        [],
+        "",
+        "<div style='text-align:center;color:#999;padding:40px;'>等待生成漫画...</div>",
+        str(uuid.uuid4()),
+        ""  # 👈 对应清空 correction_output
+    )
 
 
 def show_clear_confirmation():
@@ -844,7 +930,7 @@ with gr.Blocks() as demo:
             
             with gr.Row():
                 input_mode = gr.Radio(
-                    choices=["文字", "语音", "视频通话"],
+                    choices=["文字", "语音", "视频通话", "手语"],
                     value="文字",
                     label="输入方式",
                     info="选择一种方式开始对话",
@@ -870,8 +956,43 @@ with gr.Blocks() as demo:
                 visible=False
             )
 
+            with gr.Column(visible=False) as sign_panel:
+                gr.Markdown(
+                    "#### 🤟 手语实时识别\n"
+                    "点击下方摄像头开启实时识别，识别出的文字会实时累积到下面的输入框。"
+                    "可直接在框内修改错字，然后点【发送】。"
+                )
+                sign_camera = gr.Image(
+                    sources=["webcam"],
+                    streaming=True,
+                    type="numpy",
+                    label="手语摄像头",
+                    height=260,
+                    visible=True
+                )
+                sign_result = gr.Textbox(
+                    label="手语输入（可实时识别，也可手动修改）",
+                    lines=3,
+                    interactive=True,
+                    placeholder="识别结果会实时出现在这里，修改后点发送..."
+                )
+                clear_sign_btn = gr.Button("🗑️ 清空识别", variant="secondary")
+
             with gr.Row():
                 clear_btn = gr.Button("🗑️ 清空并重新开始")
+
+            with gr.Row():
+                enable_correction = gr.Checkbox(
+                    label="✨ 开启文本矫正（语义纠错）",
+                    value=True,
+                    scale=1
+                )
+            correction_output = gr.Textbox(
+                label="🛠️ 文本矫正过程（原文 → 矫正后）",
+                lines=2,
+                interactive=False,
+                placeholder="发送消息后，这里将实时显示文本矫正前后的对比..."
+            )
 
             with gr.Row(visible=False) as clear_confirmation:
                 gr.Markdown("确定要清空当前聊天记录并重新开始吗？")
@@ -910,21 +1031,35 @@ with gr.Blocks() as demo:
     input_mode.change(
         fn=toggle_input_mode,
         inputs=[input_mode],
-        outputs=[user_input, audio_input, video_input]
+        outputs=[user_input, audio_input, video_input, sign_panel]
+    )
+
+    sign_camera.stream(
+        fn=on_sign_frame,
+        inputs=[sign_camera, session_id],
+        outputs=[sign_result],
+        stream_every=0.2,
+        concurrency_limit=1,
+        show_progress="hidden"
+    )
+    clear_sign_btn.click(
+        fn=clear_sign_text,
+        inputs=[session_id],
+        outputs=[sign_result]
     )
     # 🌟 删掉多余的 coze_conv_id
-    send_inputs = [user_input, input_mode, audio_input, video_input, chatbot, session_id]
-    send_outputs = [user_input, audio_input, video_input, chatbot]
+    send_inputs = [user_input, input_mode, audio_input, video_input, enable_correction, chatbot, session_id]
+    send_outputs = [user_input, audio_input, video_input, chatbot, correction_output]
     
     send_btn.click(fn=user_send, inputs=send_inputs, outputs=send_outputs)
     user_input.submit(fn=user_send, inputs=send_inputs, outputs=send_outputs)
     
     clear_btn.click(fn=show_clear_confirmation, inputs=[], outputs=[clear_confirmation])
-    # 确认清空操作也去掉了末尾的会话 ID
+    # 确认清空时同步清空 correction_output
     confirm_clear_btn.click(
         fn=start_new_scenario,
         inputs=[],
-        outputs=[chatbot, script_output, comic_output, session_id]
+        outputs=[chatbot, script_output, comic_output, session_id, correction_output]
     ).then(fn=hide_clear_confirmation, inputs=[], outputs=[clear_confirmation])
     cancel_clear_btn.click(fn=hide_clear_confirmation, inputs=[], outputs=[clear_confirmation])
     # "沟通结束"按钮：移除了 reference_image 输入参数，专心搞剧本
@@ -941,16 +1076,21 @@ with gr.Blocks() as demo:
     delete_img_btn.click(fn=delete_reference_image, inputs=[], outputs=[reference_image])
 if __name__ == "__main__":
     configured_port = int(os.environ.get("PORT", 7860))
-    server_port = configured_port
+    server_port = None
     for port in range(configured_port, configured_port + 20):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_socket:
-            port_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                port_socket.bind(("127.0.0.1", port))
+                port_socket.bind(("0.0.0.0", port))
             except OSError:
                 continue
             server_port = port
             break
+
+    if server_port is None:
+        raise OSError(
+            f"端口 {configured_port}-{configured_port + 19} 全部被占用，"
+            "请关闭占用进程或通过 PORT 环境变量指定其他端口。"
+        )
 
     demo.launch(
         server_name="0.0.0.0", 
